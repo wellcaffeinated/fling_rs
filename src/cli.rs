@@ -19,6 +19,17 @@ pub enum Commands {
         #[arg(long, short, default_value = "/etc/fling/config.toml")]
         config: PathBuf,
     },
+    /// Check a config, or whether one invocation is allowed, without running anything
+    Check {
+        /// Config file to check, loaded exactly as the server loads it
+        #[arg(long, short, default_value = "/etc/fling/config.toml")]
+        config: PathBuf,
+        /// Command name and arguments to check, exactly as a client would send
+        /// them; omit to only validate the config. Everything after the command
+        /// name is an argument, even if it looks like a flag of `check`.
+        #[arg(value_name = "CMD [ARGS]", trailing_var_arg = true, allow_hyphen_values = true)]
+        invocation: Vec<String>,
+    },
     /// Relay a command through a Unix socket (default mode)
     Client {
         /// Socket path: unix:/run/fling/fling.sock or /run/fling/fling.sock

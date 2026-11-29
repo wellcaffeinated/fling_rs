@@ -1,9 +1,12 @@
+mod check;
 mod cli;
 mod client;
 mod config;
 mod protocol;
+mod rules;
 mod sandbox;
 mod server;
+mod strict;
 
 use std::path::Path;
 
@@ -24,6 +27,10 @@ const DEFAULT_SOCKET: &str = "unix:/run/fling/fling.sock";
 /// command name they belong to the relayed command (`fling obsidian --version`)
 /// and are forwarded verbatim.
 const TOP_LEVEL_FLAGS: [&str; 2] = ["--version", "-V"];
+
+/// Subcommands a user types explicitly. Any other first argument is a command
+/// name to relay, so `client` is prepended for it.
+const EXPLICIT_SUBCOMMANDS: [&str; 2] = ["server", "check"];
 
 fn parse_socket_path(s: &str) -> String {
     s.strip_prefix("unix:").unwrap_or(s).to_owned()
@@ -56,10 +63,13 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     }
 
-    // Implicit client mode: if the first argument isn't "server" (or a flag clap
-    // owns), prepend "client" so clap always sees an explicit subcommand.
+    // Implicit client mode: if the first argument isn't an explicit subcommand
+    // (or a flag clap owns), prepend "client" so clap always sees a subcommand.
     let mut args = args;
-    if args.len() > 1 && args[1] != "server" && !TOP_LEVEL_FLAGS.contains(&args[1].as_str()) {
+    if args.len() > 1
+        && !EXPLICIT_SUBCOMMANDS.contains(&args[1].as_str())
+        && !TOP_LEVEL_FLAGS.contains(&args[1].as_str())
+    {
         args.insert(1, "client".to_string());
     }
 
@@ -70,6 +80,13 @@ async fn main() -> Result<()> {
             let config = config::load(&config_path)?;
             let path = parse_socket_path(&socket);
             server::run(&path, config).await?;
+        }
+        Commands::Check { config: config_path, invocation } => {
+            let code = match invocation.split_first() {
+                None => check::run(&config_path, None, &[]),
+                Some((cmd, args)) => check::run(&config_path, Some(cmd), args),
+            };
+            std::process::exit(code);
         }
         Commands::Client { socket, cmd, args } => {
             let path = parse_socket_path(&socket);

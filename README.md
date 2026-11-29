@@ -1,6 +1,6 @@
 # fling
 
-A Unix socket command relay. A **server** exposes a default-deny set of commands, gated by per-argument glob rules. A **client** runs them with stdin/stdout/stderr and the exit code forwarded verbatim.
+A Unix socket command relay. A **server** exposes a default-deny set of commands, gated by per-command argument rules. A **client** runs them with stdin/stdout/stderr and the exit code forwarded verbatim.
 
 The typical use is cross-container: the server runs where the tool is installed, and other containers invoke it over a shared socket without ever holding the binary.
 
@@ -40,7 +40,16 @@ fling --socket unix:/run/fling/fling.sock mytool --flag arg
 fling mytool --flag arg
 ```
 
-Anything that isn't `fling server` is client mode.
+Anything that isn't `fling server` or `fling check` is client mode. To relay a command that is itself named `check`, use a symlink or `fling client check …`.
+
+Check a config without running anything:
+
+```sh
+fling check --config /etc/fling/config.toml               # is the config valid?
+fling check --config /etc/fling/config.toml mytool --flag  # would this be allowed?
+```
+
+See [Checking a config](#checking-a-config).
 
 ## Defaults
 
@@ -58,7 +67,8 @@ Per-command config defaults:
 
 | Key | Default | Effect |
 |---|---|---|
-| `allow` | *(empty)* | Denies every invocation |
+| `allow` | *(empty)* | Adds no permissions |
+| `allow_args` | *(empty)* | Adds no permissions; with `allow` also empty, every invocation is denied |
 | `sandbox` | *(unset)* | **Sandboxed** with no paths granted — set `sandbox = false` to opt out |
 | `working_dir` | *(unset)* | Starts in the sandbox's own empty `/tmp`; nothing on the host is reachable by relative path |
 | `sandbox.ro_bind` / `rw_bind` | *(empty)* | No host paths visible beyond the runtime image |
@@ -69,6 +79,7 @@ Top-level settings:
 | Key | Default | Effect |
 |---|---|---|
 | `warn_missing_bwrap` | `true` | Warn loudly at startup if `bwrap` isn't on `PATH` while commands are sandboxed |
+| `strict` | `false` | Refuse to start if any rule could let extra arguments through — see [Strict mode](#strict-mode) |
 
 ## Config
 
@@ -85,16 +96,47 @@ allow      = ["status*", "log*"]    # `git push` is denied
 [commands.convert]
 executable = "/usr/bin/convert"
 allow      = ["*"]                  # any arguments
+
+[commands.calendar]
+executable = "/usr/local/bin/calendar"
+allow_args = [
+    { args = [] },                                    # bare `calendar`
+    { args = ["today"] },                             # exactly `calendar today`
+    { args = [{ regex = '\d{4}(-\d{2})?' }] },        # `calendar 2019`, `calendar 2019-07`
+    { args = ["--month", { regex = '\d{4}-\d{2}' }] }, # `calendar --month 2019-07`
+]
 ```
 
 ### Access rules
 
-Policy is **default-deny**: a command runs only if it is configured *and* its arguments match one of its `allow` patterns.
+Policy is **default-deny**: a command runs only if it is configured *and* its arguments match one of its rules. There are two kinds of rule, and a match against any single rule of either kind permits the invocation. The command name is never part of a rule; it is implied by the config key.
 
-- Patterns match the **space-joined arguments**; the command name is implied by the config key.
+**`allow`: globs over the joined arguments.**
+
+- Each pattern is matched against the arguments **joined by single spaces**.
 - Syntax is [`globset`](https://docs.rs/globset): `*`, `?`, `[a-z]`, `{a,b}`. `*` matches any character, including spaces and `/`.
-- Patterns are compiled at startup, so a malformed glob fails immediately.
-- No `allow` key, or an empty one, denies everything.
+
+Because a glob sees one string, it can't tell where one argument ends and the next begins, so a wildcard can also let extra flags through (see [Gotchas](#gotchas)).
+
+**`allow_args`: one rule per argument.**
+
+Each entry is a table with an `args` list holding one rule per argument position:
+
+- a plain string: the argument must be exactly that value;
+- `{ regex = '…' }`: the *whole* argument must match the regex. It is always anchored at both ends, whether or not you write `^` and `$`.
+
+An entry matches only if the request has exactly as many arguments as the entry has rules and each argument matches the rule in its position. A rule never sees more than one argument, so no rule can span an argument boundary. `args = []` permits running the command with no arguments.
+
+The longer table form works too:
+
+```toml
+[[commands.calendar.allow_args]]
+args = ["--month", { regex = '\d{4}-\d{2}' }]
+```
+
+Regex syntax is the Rust [`regex`](https://docs.rs/regex) crate's: no look-around and no backreferences.
+
+**Both kinds** are compiled at startup, so a malformed glob or regex stops the server from starting. A command with neither `allow` nor `allow_args` denies everything.
 
 Every denial returns the same message, whether the command is unknown or its arguments are disallowed, so the rules don't reveal which commands exist:
 
@@ -106,7 +148,7 @@ The client prints exactly that and exits 1. The server logs the specific reason 
 
 #### Gotchas
 
-Patterns are matched as **plain text** against the arguments joined by single spaces. There is no path logic, no shell, and no notion of "one argument". That leads to a few surprises:
+`allow` patterns are matched as **plain text** against the arguments joined by single spaces. There is no path logic, no shell, and no notion of "one argument". That leads to a few surprises:
 
 | You write | You might expect | What actually happens |
 |---|---|---|
@@ -130,6 +172,67 @@ To match a literal `[`, `?`, `*` or `{`, escape it *and* use a TOML literal (sin
 allow = ['--filter \[a-z\]']    # correct: literal brackets
 allow = ["--filter \[a-z\]"]    # wrong: TOML consumes the backslash
 ```
+
+`allow_args` avoids the joined-text surprises, but has a few of its own:
+
+| You write | You might expect | What actually happens |
+|---|---|---|
+| `{ args = ["list"] }` | `list` plus flags | only exactly `list`; the argument count must match |
+| `{ args = [{ regex = 'x.*' }] }` | one argument starting with `x` | right, but `.` also matches spaces, tabs and NUL, so `x --force` *as one argument* is allowed. Use `[a-z0-9-]` style classes, or turn on [strict mode](#strict-mode) |
+| `{ regex = "\d{4}" }` | four digits | a TOML error: in a double-quoted string `\d` is an invalid escape. Use single quotes: `'\d{4}'` |
+| `{ regex = '^\d+' }` | a number prefix | the whole argument must be digits; anchoring is always on, at both ends |
+| nothing for zero arguments | bare `calendar` works | denied; add `{ args = [] }` |
+
+### Strict mode
+
+Set `strict = true` at the top level and the server refuses to start unless every rule is one that cannot let extra arguments through:
+
+- **`allow`** may contain only exact strings: a pattern containing any of `*`, `?`, `[`, `]`, `{`, `}` or `\` is refused.
+- **`allow_args`** regexes may not be able to match any whitespace or control character (space, tab, newline, NUL, and the Unicode equivalents). Exact strings in `allow_args` are always fine.
+
+```toml
+strict = true
+
+[commands.calendar]
+executable = "/usr/local/bin/calendar"
+allow      = ["today"]                                   # exact: fine
+allow_args = [{ args = [{ regex = '\d{4}(-\d{2})?' }] }]  # digits and '-' only: fine
+```
+
+A refused config stops the server and lists every offending rule, naming the command:
+
+```
+strict mode refused 2 rule(s):
+  command 'calendar': allow glob 'events *' contains '*'
+  command 'calendar': allow_args[0] argument 1: regex '.+' can match '\0' (whitespace or control character)
+```
+
+**How the regex check works.** fling parses each regex into the regex crate's HIR (high-level intermediate representation, the parsed and simplified form the regex is compiled from). Every character a match can consume comes from a literal or a character class in that tree. `.`, `\S`, negated classes such as `[^-]`, and case-insensitive letters all appear there as explicit sets of characters. fling refuses the regex if any literal or class contains a forbidden character. The check is conservative: it may refuse a regex that could never actually match a forbidden character (for example a class inside a branch that can't match), but it never accepts one that can. Rewrite a refused regex with explicit classes such as `[0-9]`, `[a-z]` or `\w`.
+
+Strict mode does not change what an exact `allow` string matches. `allow = ["events 2019"]` still matches the arguments joined by spaces, so it permits both `events 2019` and the single argument `"events 2019"`. Use `allow_args` when argument boundaries matter.
+
+### Checking a config
+
+`fling check` loads a config exactly as the server would, strict mode included, without running anything or opening a socket.
+
+```sh
+$ fling check --config config.toml
+config OK: config.toml (3 command(s), strict)
+
+$ fling check --config config.toml calendar 2019-07
+allowed: calendar ["2019-07"] matched allow_args[2] = [{ regex = '\d{4}(-\d{2})?' }]
+
+$ fling check --config config.toml calendar '2019 --x'
+denied: arguments not permitted by access rules: calendar ["2019 --x"]
+```
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Config is valid; with a command, the invocation is allowed |
+| `1` | Config is valid but the invocation is denied |
+| `2` | The config can't be read, doesn't parse, or is refused by strict mode |
+
+Everything after the command name is checked as an argument, even if it looks like one of `check`'s own flags. `--config` defaults to `/etc/fling/config.toml`, as for the server. Unlike a client, `check` prints the specific denial reason, since whoever can run it can read the config anyway.
 
 ### Sandboxing
 
@@ -190,7 +293,7 @@ All stdout/stderr frames precede the exit frame, which is terminal.
 cargo test
 ```
 
-Covers basic relay, stdin forwarding, binary round-trips, exit codes, stderr separation, hyphenated args, 1 MB output, 10 concurrent clients, glob rules, symlink invocation, sandbox defaults, frame/handshake size limits, and survival under a connection flood.
+Covers basic relay, stdin forwarding, binary round-trips, exit codes, stderr separation, hyphenated args, 1 MB output, 10 concurrent clients, glob and per-argument rules, strict mode, `fling check`, symlink invocation, sandbox defaults, frame/handshake size limits, and survival under a connection flood.
 
 ### Docker smoke test
 
