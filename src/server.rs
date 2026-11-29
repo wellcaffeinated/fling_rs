@@ -101,11 +101,11 @@ async fn handle_connection(
             .map_err(|_| anyhow!("handshake timed out after {handshake_timeout:?}"))??;
 
     // Authorize under the default-deny access rules (command must be configured
-    // and its arguments must match an allow glob). The detailed reason is logged
+    // and its arguments must match an allow rule). The detailed reason is logged
     // server-side; the client only ever sees a uniform denial, so the rules
     // don't leak which commands exist.
     let entry = match config.authorize(&request.cmd, &request.args) {
-        Ok(e) => e.clone(),
+        Ok(authorization) => authorization.command.clone(),
         Err(reason) => {
             eprintln!("fling: denied: {reason}");
             let ack = ServerAck {

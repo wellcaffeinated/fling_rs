@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -703,4 +704,144 @@ fn closed_stdin_does_not_cancel_command() {
     let out = s.run_with_stdin(&["sh", "-c", "sleep 1; echo survived"], b"");
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "survived\n");
+}
+
+// ---------------------------------------------------------------------------
+// Per-argument rules, strict mode and `fling check`
+// ---------------------------------------------------------------------------
+
+const CALENDAR_CONFIG: &str = r#"
+strict = true
+
+[commands.cal]
+executable = "/bin/echo"
+allow = ["today"]
+allow_args = [
+    { args = [{ regex = '\d{4}(-\d{2})?' }] },
+    { args = ["--config", "x"] },
+]
+"#;
+
+/// Writes `config` to a per-test path and runs `fling check --config <path> …`.
+fn check(id: &str, config: &str, args: &[&str]) -> std::process::Output {
+    let config_path = format!("/tmp/fling-test-{id}.toml");
+    std::fs::write(&config_path, config).unwrap();
+    Command::new(FLING)
+        .args(["check", "--config", &config_path])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn stdout_of(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr_of(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn allow_args_relays_matching_arguments_only() {
+    let s = TestServer::start_with_config("allow-args", CALENDAR_CONFIG, ServerOpts::default());
+
+    let allowed = s.run(&["cal", "2019-07"]);
+    assert!(allowed.status.success());
+    assert_eq!(stdout_of(&allowed), "2019-07\n");
+
+    for denied in [&["cal", "2019 --x"][..], &["cal", "2019", "--x"], &["cal", "x2019"]] {
+        let out = s.run(denied);
+        assert_eq!(out.status.code(), Some(1), "{denied:?}");
+        // The uniform denial message is unchanged.
+        assert_eq!(stderr_of(&out), "You are not authorized to execute this command\n");
+    }
+}
+
+#[test]
+fn check_without_command_validates_config() {
+    let out = check("check-valid", CALENDAR_CONFIG, &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert!(stdout_of(&out).contains("config OK"), "{}", stdout_of(&out));
+}
+
+#[test]
+fn check_reports_the_matching_rule() {
+    let out = check("check-allowed", CALENDAR_CONFIG, &["cal", "2019"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert!(stdout_of(&out).contains(r"allow_args[0] = [{ regex = '\d{4}(-\d{2})?' }]"));
+
+    let out = check("check-glob", CALENDAR_CONFIG, &["cal", "today"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout_of(&out).contains("allow glob 'today'"), "{}", stdout_of(&out));
+}
+
+#[test]
+fn check_forwards_hyphenated_arguments_to_the_rules() {
+    // `--config` after the command name is an argument to check, not a flag.
+    let out = check("check-hyphen", CALENDAR_CONFIG, &["cal", "--config", "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout_of(&out), stderr_of(&out));
+    assert!(stdout_of(&out).contains("allow_args[1]"), "{}", stdout_of(&out));
+}
+
+#[test]
+fn check_denies_with_the_reason() {
+    for (id, args) in [
+        ("check-denied-space", &["cal", "2019 --x"][..]),
+        ("check-denied-count", &["cal", "2019", "--x"]),
+        ("check-denied-unknown", &["nope"]),
+    ] {
+        let out = check(id, CALENDAR_CONFIG, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(stdout_of(&out).starts_with("denied: "), "{}", stdout_of(&out));
+    }
+}
+
+#[test]
+fn check_runs_nothing() {
+    let marker = "/tmp/fling-test-check-runs-nothing.marker";
+    let _ = std::fs::remove_file(marker);
+    let config = "[commands.touch]\nexecutable = \"/usr/bin/touch\"\nallow = [\"*\"]\nsandbox = false\n";
+    let out = check("check-runs-nothing", config, &["touch", marker]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!Path::new(marker).exists(), "check executed the command");
+}
+
+#[test]
+fn check_refuses_strict_violations() {
+    let config = "strict = true\n[commands.cal]\nexecutable = \"/bin/echo\"\nallow = [\"events *\"]\nallow_args = [{ args = [{ regex = '.+' }] }]\n";
+    let out = check("check-strict", config, &["cal", "events"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = stderr_of(&out);
+    assert!(stderr.contains("command 'cal': allow glob 'events *'"), "{stderr}");
+    assert!(stderr.contains("allow_args[0] argument 1: regex '.+'"), "{stderr}");
+}
+
+#[test]
+fn check_fails_on_unreadable_or_invalid_config() {
+    let out = Command::new(FLING)
+        .args(["check", "--config", "/nonexistent/fling.toml"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+
+    let out = check("check-invalid", "[commands.x]\nexecutable = 1\n", &[]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn server_refuses_to_start_on_strict_violation() {
+    let config_path = "/tmp/fling-test-strict-server.toml";
+    let socket = "/tmp/fling-test-strict-server.sock";
+    std::fs::write(
+        config_path,
+        "strict = true\n[commands.ls]\nexecutable = \"/bin/ls\"\nallow = [\"*\"]\n",
+    )
+    .unwrap();
+    let out = Command::new(FLING)
+        .args(["server", "--socket", socket, "--config", config_path])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = stderr_of(&out);
+    assert!(stderr.contains("command 'ls': allow glob '*'"), "{stderr}");
 }
