@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/wellcaffeinated/fling_rs/compare/v0.2.2...v0.3.0) - 2026-11-29
+
+### Added
+
+- [**breaking**] add per-argument allow rules, strict mode and `fling check`
+
+### Fixed
+
+- *(config)* reject unknown config keys instead of ignoring them
+
+### Other
+
+- document allow_args, strict mode and fling check
+
 ## [0.2.2](https://github.com/wellcaffeinated/fling_rs/compare/v0.2.1...v0.2.2) - 2026-11-02
 
 ### Fixed
