@@ -41,6 +41,7 @@ pub struct CommandConfig {
 
 /// Filesystem sandbox applied to a command via `bwrap` (bubblewrap).
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Sandbox {
     /// Paths bind-mounted read-only into the sandbox.
     #[serde(default)]
@@ -150,7 +151,11 @@ impl Config {
 // Deserialization: raw TOML shapes compiled into the runtime `Config`.
 // ---------------------------------------------------------------------------
 
+/// Unknown keys are refused at every level rather than ignored: a misplaced
+/// `strict = true` under a command table would otherwise silently leave strict
+/// mode off.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawConfig {
     #[serde(default = "default_true")]
     warn_missing_bwrap: bool,
@@ -162,6 +167,7 @@ struct RawConfig {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawCommand {
     executable: String,
     working_dir: Option<String>,
@@ -448,6 +454,26 @@ mod tests {
                 "[commands.bad]\nexecutable = \"/bin/echo\"\nallow_args = [{entry}]\n"
             );
             assert!(parse(&toml).is_err(), "{entry}");
+        }
+    }
+
+    #[test]
+    fn misplaced_strict_is_rejected_not_ignored() {
+        // Under a command table `strict` is an unknown key. Ignoring it would
+        // leave strict mode silently off, so it must fail to load instead.
+        let toml = "[commands.ls]\nexecutable = \"/bin/ls\"\nallow = [\"*\"]\nstrict = true\n";
+        let err = parse(toml).unwrap_err().to_string();
+        assert!(err.contains("unknown field `strict`"), "{err}");
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_at_every_level() {
+        for toml in [
+            "stict = true\n[commands.ls]\nexecutable = \"/bin/ls\"\n",
+            "[commands.ls]\nexecutable = \"/bin/ls\"\nallow_arg = []\n",
+            "[commands.ls]\nexecutable = \"/bin/ls\"\n[commands.ls.sandbox]\nro_bnd = [\"/etc\"]\n",
+        ] {
+            assert!(parse(toml).is_err(), "{toml}");
         }
     }
 
