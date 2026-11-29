@@ -18,9 +18,12 @@ If `cargo fetch` hasn't been run yet, do that first — crates.io downloads can 
 
 | File | Role |
 |---|---|
-| `src/main.rs` | Entry point. Two dispatch checks before clap: (1) symlink mode — if `argv[0]`'s basename isn't `fling`, that name is the command to relay and all args are forwarded; socket comes from `$FLING_SOCKET`. (2) implicit client mode — if `argv[1]` isn't `server` (or one of `TOP_LEVEL_FLAGS`, the `--version`/`-V` pair clap answers itself), prepend `client`. The flag exemption is first-position only, so a relayed command's own `--version` still forwards. |
+| `src/main.rs` | Entry point. Two dispatch checks before clap: (1) symlink mode — if `argv[0]`'s basename isn't `fling`, that name is the command to relay and all args are forwarded; socket comes from `$FLING_SOCKET`. (2) implicit client mode — if `argv[1]` isn't one of `EXPLICIT_SUBCOMMANDS` (`server`, `check`) or `TOP_LEVEL_FLAGS`, the `--version`/`-V` pair clap answers itself), prepend `client`. The flag exemption is first-position only, so a relayed command's own `--version` still forwards. |
 | `src/cli.rs` | clap structs. `Client` subcommand is internal; users omit it. `--socket` reads `$FLING_SOCKET` and defaults to `unix:/run/fling/fling.sock`. |
-| `src/config.rs` | TOML config loading + `Config::authorize` (default-deny). Allow globs are compiled to a `globset::GlobSet` per command at load (fail-fast on bad patterns). Resolves the `sandbox` key (absent → on; `false` → off; table → settings). Read once at startup, wrapped in `Arc<Config>`. |
+| `src/config.rs` | TOML config loading + `Config::authorize` (default-deny), which returns the command and the `MatchedRule`. Allow globs are compiled to a `globset::GlobSet` per command at load (fail-fast on bad patterns); `allow_args` entries are compiled via `rules.rs`; with `strict = true`, `strict.rs` vets every rule before the config is returned. Resolves the `sandbox` key (absent → on; `false` → off; table → settings). Read once at startup, wrapped in `Arc<Config>`. |
+| `src/rules.rs` | `allow_args` entries (`ArgPattern`): one `ArgRule` (exact string or anchored regex) per argument position. |
+| `src/strict.rs` | Strict-mode checks: `allow` globs must contain no glob metacharacter; `allow_args` regexes must not be able to match whitespace/control chars (checked on the regex-syntax HIR). |
+| `src/check.rs` | `fling check`: loads the config like the server, then reports validity or whether one invocation is allowed and by which rule. Never runs anything or opens a socket. Exit 0 allowed/valid, 1 denied, 2 config error. |
 | `src/sandbox.rs` | `build_command` — returns the `tokio::process::Command` to spawn, wrapping it in `bwrap` unless the command sets `sandbox = false`. Also `bwrap_on_path` for the startup warning. |
 | `src/protocol.rs` | Wire format: `read_frame`/`write_frame` for binary frames, `read_json_line`/`write_json_line` for the handshake. |
 | `src/server.rs` | Accept loop + per-connection handler. Each connection spawns 4 tasks (A: stdin relay, B: stdout, C: stderr, D: socket writer). |
@@ -30,9 +33,11 @@ If `cargo fetch` hasn't been run yet, do that first — crates.io downloads can 
 
 ## Access-rule model
 
-- **Default-deny**: a request is authorized only if `config.commands` contains the command name *and* one of that command's `allow` globs matches the space-joined arguments. See `Config::authorize`.
-- **Patterns match args only** — the command name is implied by the config key. `allow = ["*"]` permits any arguments; an absent/empty `allow` denies everything.
+- **Default-deny**: a request is authorized only if `config.commands` contains the command name *and* either one of its `allow` globs matches the space-joined arguments or one of its `allow_args` entries matches the arguments one by one. See `Config::authorize`.
+- **Rules match args only** — the command name is implied by the config key. `allow = ["*"]` permits any arguments; with both `allow` and `allow_args` absent/empty, everything is denied.
 - Globs use the `globset` crate (`*`, `?`, `[...]`, `{a,b}`); `*` matches across `/` (literal_separator defaults off). Compiled at load.
+- `allow_args` entries need exactly one rule per argument (`args = []` for none). A regex rule is compiled as `\A(?:source)\z`, but only after `source` compiles on its own — otherwise `x)|(.*` would close the group and escape the anchors. Keep that order.
+- **Strict mode** (`strict = true`) is a load-time refusal, never a runtime check: the server won't start, and `fling check` exits 2. The regex check walks the HIR and refuses any literal or class containing a `\s`/`\p{Cc}` character; it may falsely refuse but must never falsely accept. Bytes ≥ 0x80 in `(?-u)` classes are refused because they can be part of a UTF-8 whitespace character.
 - **Uniform denial**: `Config::authorize` returns a detailed `Err` reason which the server logs to its own stderr (`fling: denied: …`), but the client only ever receives `"You are not authorized to execute this command"` via `ServerAck{ok:false}`. The client prints that message verbatim (no `fling:` prefix) and exits 1. Don't leak the specific reason to the client.
 
 ## Sandboxing
